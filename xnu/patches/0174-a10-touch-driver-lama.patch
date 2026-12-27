@@ -1,0 +1,1608 @@
+diff --git a/bsd/dev/a10_touch.c b/bsd/dev/a10_touch.c
+index 2f0d7b5..1bc18df 100644
+--- a/bsd/dev/a10_touch.c
++++ b/bsd/dev/a10_touch.c
+@@ -1,72 +1,33 @@
+ /*
+- * A10 (Exynos 7884B) SEC touchscreen (s6d7at0b01) over HSI2C or bit-banged
+- * I2C.
++ * A10 (Exynos 7884B) SEC touchscreen (s6d7at0b01) over bit-banged I2C.
+  *
+- * The panel's touch controller sits on hsi2c@13930000 (USI0 channel 1, I2C
+- * address 0x48) with SDA on GPC2-2 and SCL on GPC2-3.  Two transports are
+- * implemented:
++ * The panel's touch controller sits on hsi2c@13930000 (I2C address 0x48)
++ * with SDA on GPC2-2 and SCL on GPC2-3.  The HSI2C block needs the CMU
++ * gate and USI mode programming, and shares its pin bank with the display
++ * pipeline; a plain open-drain bit-bang on the GPIO function of those two
++ * pins needs neither and is fast enough for polled touch (one 8-byte
++ * event read is about 1 ms at 100 kHz).
+  *
+- *   - HSI2C: the real controller.  It needs the LBLK_PERIC_QCH_HSI2C0 clock
+- *     gate in the PERI SFR block (0x10013008), USI0 mode at 0x10032000,
+- *     GPC2-2/3 in function 2 with no pulls, and the controller's FS timing
+- *     registers.  Transfers are polled (no IRQ) and hardware-timed.
+- *
+- *   - bit-bang: open-drain GPIO on the same pins.  It needs neither the
+- *     gate nor the USI block and is fast enough for polled touch (one
+- *     8-byte event read is about 1 ms at 100 kHz).  It remains the fallback
+- *     when HSI2C cannot be brought up, and the default in QEMU.
+- *
+- * QEMU virt advertises a 62.5 MHz generic timer and has no device at any
+- * of these PMU/PERI addresses; A10 CNTFRQ is 26 MHz.  HSI2C is therefore
+- * skipped whenever gPEClockFrequencyInfo.timebase_frequency_hz is
+- * 62.5 MHz, before any of its MMIO is read.  The QCH gate is checked first
+- * and every later controller access is conditional on it having been
+- * confirmed on.
+- *
+- * The controller is powered by tsp_ldo_en on GPG2-1 (1.8 V, active high,
++ * The controller is powered by tsp_ldo_en on GPG2-1 (3.3 V, active high,
+  * regulator-boot-on in the stock DTS).  The bootloader may have turned it
+- * off, so bring-up power-cycles it and waits for the IC to boot.  The
+- * power cycle uses the GPIO function of GPC2 for its bus recovery, so the
+- * HSI2C pinmux and controller are re-armed after every power-on.
++ * off, so bring-up power-cycles it and waits for the IC to boot.
+  *
+  * The protocol is the stock Samsung sec_ts one: read register 0x60 for
+  * one 8-byte event, byte 0 == 0 means the queue is empty, byte 7 bits
+- * 5:0 hold the number of further events which are read one at a time.
+- * Coordinates are 12-bit x/y split across bytes 1..3; finger id is
+- * (byte0 >> 2) & 0xf, action (byte0 >> 6) & 3 (1 press, 2 move, 3 release).
+- *
+- * The stock driver's bring-up order matters: after power-on the IC sends
+- * a boot-complete status event and only then accepts commands.  It then
+- * needs SEC_TS_CMD_SET_TOUCHFUNCTION (0x30, two bytes, touch|palm|wet =
+- * 0x61) before SEC_TS_CMD_SENSE_ON (0x10).  Without the function mask the
+- * IC acknowledges the bus but never reports coordinates.  A watchdog or
+- * ESD reset repeats the same boot-complete event, so the poll loop puts
+- * the IC back into app mode when it sees one.
+- *
+- * Bit-banged transactions run with preemption disabled.  A context switch
+- * in the middle of a bit-banged byte leaves SCL low long enough for the
+- * IC's I2C timeout to fire; the transaction then ends mid-byte and the
+- * controller stops acknowledging until it is power-cycled.  This was the
+- * failure mode that killed touch on the first boot with a loaded system.
+- * HSI2C transfers are autonomous, so they do not disable preemption.
++ * 5:0 hold the number of further events which are read in one 0x61
++ * burst.  Coordinates are 12-bit x/y split across bytes 1..3; finger id
++ * is (byte0 >> 2) & 0xf, action (byte0 >> 6) & 3 (1 press, 2 move,
++ * 3 release).
+  *
+  * Everything is polled; the controller's EINT line is not used.  Boot
+  * arguments: a10touch=0 disables, a10touch_debug=1 logs events and a
+  * heartbeat, a10touch_ms=N poll interval (default 15), a10touch_reset=1
+- * forces one extra power cycle at bring-up, a10touch_bus=0 auto /
+- * 1 HSI2C only / 2 bit-bang only / 3 in-kernel sec_ts model,
+- * a10touch_usi=2|3 overrides the USI0 mode (default 2, the live DTS
+- * "hsi2c1" single-channel value written by the stock usi driver; 3 is the
+- * vendor i2c driver's dual-channel resume value, kept as an experiment).
+- * a10touch_sim=1 selects the in-kernel model and starts it as soon as the
+- * HID touch service registers; it is meant for the QEMU stand and never
+- * touches A10 GPIO/HSI2C MMIO.
++ * forces a software reset at bring-up.
+  */
+ #if defined(ARM64_BOARD_CONFIG_SWEET)
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <kern/clock.h>
+-#include <kern/cpu_data.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+@@ -95,18 +56,7 @@ void a10_touch_init(void);
+ 
+ #define A10_TOUCH_SDA_PIN   2u
+ #define A10_TOUCH_SCL_PIN   3u
+-#define A10_TOUCH_LDO_PIN   1u	/* tsp_ldo_en on GPG2-1, active high, 1.8 V */
+-
+-/*
+- * USI0 mode values from the stock usi.c.  The live DTS gives the touch's
+- * USI0 node usi_mode = "hsi2c1" (2), and the vendor i2c driver only writes
+- * 3 (dual hsi2c0+hsi2c1) when the register still reads zero, so the stock
+- * runtime value for this bus is 2.  Mode 3 remains available as an
+- * experiment; it also enables channel 0 on GPC2-0/1, which belongs to
+- * other peripherals on this board.
+- */
+-#define A10_USI_HSI2C1_SINGLE      2
+-#define A10_USI_HSI2C0_HSI2C1_DUAL 3
++#define A10_TOUCH_LDO_PIN   1u	/* tsp_ldo_en on GPG2-1, active high, 3.3 V */
+ 
+ #define A10_TOUCH_ADDR      0x48u
+ #define A10_TOUCH_MAX_X     720
+@@ -114,123 +64,19 @@ void a10_touch_init(void);
+ #define A10_TOUCH_FINGERS   10
+ 
+ /* sec_ts registers */
+-#define SEC_TS_READ_FW_INTEGRITY   0x21
+-#define SEC_TS_READ_DEVICE_ID      0x22
+ #define SEC_TS_READ_ID             0x52
+ #define SEC_TS_READ_BOOT_STATUS    0x55
+ #define SEC_TS_READ_TS_STATUS      0xaf
+ #define SEC_TS_READ_ONE_EVENT      0x60
++#define SEC_TS_READ_ALL_EVENT      0x61
+ #define SEC_TS_CMD_CLEAR_EVENT     0x62
+ #define SEC_TS_CMD_SENSE_ON        0x10
+-#define SEC_TS_CMD_SET_TOUCHFUNC   0x30
+-
+-/* sec_ts boot status values and the default touch-function mask. */
+-#define SEC_TS_STATUS_BOOT_MODE    0x10
+-#define SEC_TS_STATUS_APP_MODE     0x20
+-#define SEC_TS_ACK_BOOT_COMPLETE   0x00
+-#define SEC_TS_DEFAULT_SETFUNC     0x61	/* touch | palm | wet */
+-
+-/* Event ids: byte 0 bits 1:0. */
+-#define SEC_TS_EVENT_COORDINATE    0
+-#define SEC_TS_EVENT_STATUS        1
+-#define SEC_TS_EVENT_GESTURE       2
+-
+-/* Status event sub-type: byte 0 bits 5:2. */
+-#define SEC_TS_STYPE_ERR           1
+-#define SEC_TS_STYPE_INFO          2
++#define SEC_TS_CMD_SW_RESET        0x42
+ 
+ #define A10_TOUCH_EVENT_SIZE       8
+ #define A10_TOUCH_MAX_EVENTS       32
+ #define A10_TOUCH_HALF_US          5
+ 
+-/*
+- * Transports.  a10touch_bus selects the policy; a10_touch_bus is the
+- * transport actually in use and can drop from HSI2C to bit-bang at run
+- * time (never the other way round).
+- */
+-#define A10_TOUCH_BUS_AUTO         0
+-#define A10_TOUCH_BUS_HSI2C        1
+-#define A10_TOUCH_BUS_BITBANG      2
+-#define A10_TOUCH_BUS_SIM          3
+-
+-/* hsi2c@13930000, USI0 channel 1, GATE_HSI2C0. */
+-#define A10_HSI2C_PA               0x13930000u
+-#define A10_HSI2C_USI_PA           0x10032000u	/* USI0 mode register */
+-#define A10_HSI2C_QCH_PA           0x10010000u	/* PERI SFR block */
+-#define A10_HSI2C_QCH_SIZE         0x8000u	/* covers 0x2028/0x3008 */
+-#define A10_HSI2C_QCH_OFF          0x3008u	/* QCH_CON_..._HSI2C0 */
+-#define A10_HSI2C_PCLK_OFF         0x2028u	/* CLK_CON_GAT_..._HSI2C0_PCLK */
+-#define A10_HSI2C_MMIO_SIZE        0x1000u
+-
+-/* Register offsets from the Samsung i2c-exynos5 driver. */
+-#define A10_HSI2C_CTL              0x00u
+-#define A10_HSI2C_FIFO_CTL         0x04u
+-#define A10_HSI2C_TRAILING         0x08u
+-#define A10_HSI2C_INT_EN           0x20u
+-#define A10_HSI2C_INT_STAT         0x24u
+-#define A10_HSI2C_FIFO_STAT        0x30u
+-#define A10_HSI2C_TX_DATA          0x34u
+-#define A10_HSI2C_RX_DATA          0x38u
+-#define A10_HSI2C_CONF             0x40u
+-#define A10_HSI2C_AUTO_CONF        0x44u
+-#define A10_HSI2C_TIMEOUT          0x48u
+-#define A10_HSI2C_TRANS            0x50u
+-#define A10_HSI2C_FS1              0x60u
+-#define A10_HSI2C_FS2              0x64u
+-#define A10_HSI2C_FS3              0x68u
+-#define A10_HSI2C_SLA              0x6cu
+-#define A10_HSI2C_ADDR             0x70u
+-
+-/* CTL */
+-#define A10_HSI2C_MASTER           (1u << 3)
+-#define A10_HSI2C_RXCHON           (1u << 6)
+-#define A10_HSI2C_TXCHON           (1u << 7)
+-#define A10_HSI2C_SW_RST           (1u << 31)
+-
+-/* CONF / AUTO_CONF */
+-#define A10_HSI2C_AUTO_MODE        (1u << 31)
+-#define A10_HSI2C_HS_MODE          (1u << 29)
+-#define A10_HSI2C_READ             (1u << 16)
+-#define A10_HSI2C_STOP             (1u << 17)
+-#define A10_HSI2C_RUN              (1u << 31)
+-
+-/* INT_EN / INT_STAT */
+-#define A10_HSI2C_INT_DONE         (1u << 7)
+-#define A10_HSI2C_INT_CHK_STATE    (0xfu << 8)
+-#define A10_HSI2C_INT_EN_BASE      0xf80u
+-#define A10_HSI2C_INT_RX           (0x42u)
+-#define A10_HSI2C_INT_TX           (0x01u)
+-
+-/* FIFO_STAT */
+-#define A10_HSI2C_TX_FIFO_FULL     (1u << 7)
+-#define A10_HSI2C_RX_FIFO_LVL(v)   (((v) >> 16) & 0x7fu)
+-#define A10_HSI2C_FIFO_SIZE        16u
+-
+-/* TRANS */
+-#define A10_HSI2C_MASTER_BUSY      (1u << 17)
+-#define A10_HSI2C_TIMEOUT_AUTO     (1u << 4)
+-#define A10_HSI2C_NO_DEV           (1u << 3)
+-#define A10_HSI2C_NO_DEV_ACK       (1u << 2)
+-#define A10_HSI2C_TRANS_ABORT      (1u << 1)
+-#define A10_HSI2C_TRANS_DONE       (1u << 0)
+-
+-/* QCH_CON */
+-#define A10_HSI2C_QCH_ENABLE       (1u << 0)
+-#define A10_HSI2C_QCH_REQ          (1u << 1)
+-
+-/* CLK_CON_GAT_*: MANUAL makes CG_VAL the switch, CG_VAL=1 passes clock. */
+-#define A10_HSI2C_GATE_MANUAL      (1u << 20)
+-#define A10_HSI2C_GATE_CG_VAL      (1u << 21)
+-
+-/* Message results. */
+-#define A10_HSI2C_OK               0
+-#define A10_HSI2C_NAK              1
+-#define A10_HSI2C_ERR              2
+-
+-/* 100 ms covers a nine-byte message even with the slow fallback timing. */
+-#define A10_HSI2C_POLL_US          100000u
+-#define A10_HSI2C_STOP_POLL_US     20000u
+-
+ static vm_offset_t a10_touch_gpio;
+ static int a10_touch_ms = 15;
+ static int a10_touch_debug;
+@@ -243,40 +89,6 @@ static bool a10_touch_down[A10_TOUCH_FINGERS];
+ static int a10_touch_last_x[A10_TOUCH_FINGERS];
+ static int a10_touch_last_y[A10_TOUCH_FINGERS];
+ 
+-/* HSI2C state. */
+-static int a10_touch_bus_arg = A10_TOUCH_BUS_AUTO;
+-static int a10_touch_bus = A10_TOUCH_BUS_BITBANG;
+-static int a10_touch_usi_mode = A10_USI_HSI2C1_SINGLE;
+-static vm_offset_t a10_touch_hsi2c;
+-static vm_offset_t a10_touch_usi;
+-static vm_offset_t a10_touch_qch;
+-static bool a10_touch_hsi2c_gated;
+-static bool a10_touch_hsi2c_timing_fallback;
+-static unsigned a10_touch_hsi2c_errors;
+-static unsigned a10_touch_hsi2c_logged;
+-static uint32_t a10_touch_fs1;
+-static uint32_t a10_touch_fs2;
+-static uint32_t a10_touch_fs3;
+-static uint32_t a10_touch_sla;
+-static uint32_t a10_touch_conf;
+-
+-/* ---- in-kernel sec_ts model (a10touch_sim=1, QEMU stand) -------------- */
+-
+-#define A10_TOUCH_SIM_QUEUE   8
+-#define A10_TOUCH_SIM_PERIOD  20	/* event reads between scripted events */
+-#define A10_TOUCH_SIM_POLLS   400	/* bounded poll loop for the QEMU stand */
+-
+-static struct {
+-	bool active;
+-	bool sense_on;
+-	uint8_t func;
+-	unsigned tick;
+-	unsigned script;
+-	unsigned head;
+-	unsigned tail;
+-	uint8_t ev[A10_TOUCH_SIM_QUEUE][A10_TOUCH_EVENT_SIZE];
+-} a10_touch_sim;
+-
+ static uint32_t
+ a10_touch_rd(uint32_t off)
+ {
+@@ -298,154 +110,11 @@ a10_touch_wait_ms(unsigned ms)
+ {
+ 	uint64_t deadline;
+ 
+-	/*
+-	 * QEMU's virt board reaches this thread before bsd_init with timer
+-	 * interrupts still masked, so a timed block never returns.  The
+-	 * model has no timing to respect; the poll loop below bounds itself
+-	 * instead of waiting.
+-	 */
+-	if (a10_touch_bus == A10_TOUCH_BUS_SIM) {
+-		return;
+-	}
+ 	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+ 	(void)assert_wait_deadline(&a10_touch_chan, THREAD_UNINT, deadline);
+ 	thread_block(THREAD_CONTINUE_NULL);
+ }
+ 
+-/* ---- in-kernel sec_ts model (QEMU stand) ------------------------------- */
+-
+-static void
+-a10_touch_sim_reset(void)
+-{
+-	memset(&a10_touch_sim, 0, sizeof(a10_touch_sim));
+-	a10_touch_sim.active = true;
+-	a10_touch_sim.func = SEC_TS_DEFAULT_SETFUNC;
+-	a10_touch_sim.tick = 1;
+-}
+-
+-static void
+-a10_touch_sim_enqueue(uint8_t action, unsigned x, unsigned y)
+-{
+-	unsigned next = (a10_touch_sim.tail + 1u) % A10_TOUCH_SIM_QUEUE;
+-	uint8_t *e;
+-
+-	if (next == a10_touch_sim.head) {
+-		return;
+-	}
+-	e = a10_touch_sim.ev[a10_touch_sim.tail];
+-	memset(e, 0, A10_TOUCH_EVENT_SIZE);
+-	e[0] = (uint8_t)((action << 6) | (1u << 2) |
+-	    SEC_TS_EVENT_COORDINATE);
+-	e[1] = (uint8_t)(x >> 4);
+-	e[2] = (uint8_t)(y >> 4);
+-	e[3] = (uint8_t)(((x & 0xfu) << 4) | (y & 0xfu));
+-	a10_touch_sim.tail = next;
+-}
+-
+-static void
+-a10_touch_sim_next(void)
+-{
+-	struct sim_point {
+-		uint8_t action;
+-		uint16_t x, y;
+-	};
+-	static const struct sim_point script[] = {
+-		{ 1, 360, 760 },	/* press */
+-		{ 2, 380, 800 },	/* move */
+-		{ 2, 430, 860 },
+-		{ 2, 470, 900 },
+-		{ 3, 470, 900 },	/* release */
+-		{ 1, 200, 300 },	/* second tap */
+-		{ 3, 200, 300 },
+-	};
+-	const struct sim_point *s;
+-
+-	if (!a10_touch_sim.sense_on) {
+-		return;
+-	}
+-	if (++a10_touch_sim.tick < A10_TOUCH_SIM_PERIOD) {
+-		return;
+-	}
+-	a10_touch_sim.tick = 0;
+-	s = &script[a10_touch_sim.script];
+-	a10_touch_sim_enqueue(s->action, s->x, s->y);
+-	a10_touch_sim.script = (a10_touch_sim.script + 1u) %
+-	    (sizeof(script) / sizeof(script[0]));
+-}
+-
+-static bool
+-a10_touch_sim_read(uint8_t reg, uint8_t *buf, int len)
+-{
+-	if (!a10_touch_sim.active || buf == NULL || len <= 0) {
+-		return false;
+-	}
+-	memset(buf, 0, (size_t)len);
+-	switch (reg) {
+-	case SEC_TS_READ_DEVICE_ID:
+-		if (len >= 5) {
+-			buf[0] = 0x53;	/* "SEzp", as seen on the A10 */
+-			buf[1] = 0x45;
+-			buf[2] = 0x7a;
+-			buf[3] = 0x70;
+-			buf[4] = 0x00;
+-		}
+-		break;
+-	case SEC_TS_READ_FW_INTEGRITY:
+-		buf[0] = 0xff;
+-		break;
+-	case SEC_TS_READ_BOOT_STATUS:
+-		buf[0] = SEC_TS_STATUS_APP_MODE;
+-		break;
+-	case SEC_TS_READ_TS_STATUS:
+-		break;
+-	case SEC_TS_READ_ONE_EVENT:
+-		if (len >= A10_TOUCH_EVENT_SIZE) {
+-			if (a10_touch_sim.head == a10_touch_sim.tail) {
+-				a10_touch_sim_next();
+-			}
+-			if (a10_touch_sim.head != a10_touch_sim.tail) {
+-				memcpy(buf,
+-				    a10_touch_sim.ev[a10_touch_sim.head],
+-				    A10_TOUCH_EVENT_SIZE);
+-				a10_touch_sim.head =
+-				    (a10_touch_sim.head + 1u) %
+-				    A10_TOUCH_SIM_QUEUE;
+-			}
+-		}
+-		break;
+-	default:
+-		break;
+-	}
+-	return true;
+-}
+-
+-static bool
+-a10_touch_sim_write(const uint8_t *buf, int len)
+-{
+-	if (!a10_touch_sim.active || buf == NULL || len <= 0) {
+-		return false;
+-	}
+-	switch (buf[0]) {
+-	case SEC_TS_CMD_SET_TOUCHFUNC:
+-		if (len >= 2) {
+-			a10_touch_sim.func = buf[1];
+-		}
+-		break;
+-	case SEC_TS_CMD_SENSE_ON:
+-		a10_touch_sim.sense_on = true;
+-		printf("A10 TOUCH: sim sense-on, func %02x\n",
+-		    a10_touch_sim.func);
+-		break;
+-	case SEC_TS_CMD_CLEAR_EVENT:
+-		a10_touch_sim.head = a10_touch_sim.tail = 0;
+-		a10_touch_sim.tick = 1;
+-		break;
+-	default:
+-		break;
+-	}
+-	return true;
+-}
+-
+ /* ---- open-drain bit-bang on GPC2-2 / GPC2-3 ---------------------------- */
+ 
+ static void
+@@ -658,7 +327,7 @@ a10_touch_read_byte(bool ack)
+ }
+ 
+ static bool
+-a10_i2c_write_locked(uint8_t addr, const uint8_t *buf, int len)
++a10_i2c_write(uint8_t addr, const uint8_t *buf, int len)
+ {
+ 	bool ok;
+ 
+@@ -674,7 +343,7 @@ a10_i2c_write_locked(uint8_t addr, const uint8_t *buf, int len)
+ }
+ 
+ static bool
+-a10_i2c_read_locked(uint8_t addr, uint8_t reg, uint8_t *buf, int len)
++a10_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, int len)
+ {
+ 	bool ok;
+ 
+@@ -696,594 +365,6 @@ a10_i2c_read_locked(uint8_t addr, uint8_t reg, uint8_t *buf, int len)
+ 	return ok;
+ }
+ 
+-/* ---- HSI2C transport (hsi2c@13930000, USI0 channel 1) ----------------- */
+-
+-static void a10_touch_drop_all(void);
+-
+-static uint32_t
+-a10_mmio_rd(vm_offset_t base, uint32_t off)
+-{
+-	uint32_t v = *(volatile uint32_t *)(base + off);
+-
+-	__asm__ volatile("dmb oshld" ::: "memory");
+-	return v;
+-}
+-
+-static void
+-a10_mmio_wr(vm_offset_t base, uint32_t off, uint32_t val)
+-{
+-	__asm__ volatile("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)(base + off) = val;
+-	__asm__ volatile("dsb osh" ::: "memory");
+-}
+-
+-static bool
+-a10_touch_hsi2c_platform_ok(void)
+-{
+-	unsigned long tb = gPEClockFrequencyInfo.timebase_frequency_hz;
+-
+-	/*
+-	 * QEMU virt advertises a 62.5 MHz generic timer in the ADT and models
+-	 * no device at any of the A10 PMU/PERI addresses.  The A10 FDT says
+-	 * 26 MHz, so this reliably keeps the QEMU guest away from unmapped
+-	 * MMIO before the first HSI2C access.
+-	 */
+-	if (tb == 62500000ul) {
+-		printf("A10 TOUCH: timebase %lu Hz is QEMU, HSI2C not "
+-		    "present\n", tb);
+-		return false;
+-	}
+-	return true;
+-}
+-
+-/*
+- * QCH_CON_LBLK_PERIC_QCH_HSI2C0 (PERI SFR block + 0x3008, PA 0x10013008):
+- * ENABLE forces the block clock on, REQ is the request bit the vendor ra
+- * code drives too.  This is the first register touched; nothing at
+- * 0x13930000 may be read until ENABLE reads back.
+- */
+-static bool
+-a10_touch_qch_on(void)
+-{
+-	uint32_t v;
+-	unsigned i;
+-
+-	v = a10_mmio_rd(a10_touch_qch, A10_HSI2C_QCH_OFF);
+-	if (!(v & A10_HSI2C_QCH_ENABLE)) {
+-		a10_mmio_wr(a10_touch_qch, A10_HSI2C_QCH_OFF,
+-		    v | A10_HSI2C_QCH_ENABLE | A10_HSI2C_QCH_REQ);
+-		for (i = 0; i < 100; i++) {
+-			v = a10_mmio_rd(a10_touch_qch, A10_HSI2C_QCH_OFF);
+-			if (v & A10_HSI2C_QCH_ENABLE) {
+-				break;
+-			}
+-			delay(10);
+-		}
+-	}
+-	if (!(v & A10_HSI2C_QCH_ENABLE)) {
+-		printf("A10 TOUCH: HSI2C QCH enable failed (%08x)\n", v);
+-		return false;
+-	}
+-	printf("A10 TOUCH: HSI2C QCH %08x (enable, req %u)\n", v,
+-	    (v & A10_HSI2C_QCH_REQ) ? 1u : 0u);
+-
+-	/*
+-	 * QCH covers the block handshake; the separate APB PCLK gate must
+-	 * pass too before the controller registers at 0x13930000 are
+-	 * reachable.  Use the vendor ra_set_gate() encoding (MANUAL makes
+-	 * CG_VAL the switch).  If CG_VAL does not stick the PERI domain is
+-	 * off and a controller access could hang the bus, so stop here.
+-	 */
+-	v = a10_mmio_rd(a10_touch_qch, A10_HSI2C_PCLK_OFF);
+-	a10_mmio_wr(a10_touch_qch, A10_HSI2C_PCLK_OFF,
+-	    v | A10_HSI2C_GATE_MANUAL | A10_HSI2C_GATE_CG_VAL);
+-	v = a10_mmio_rd(a10_touch_qch, A10_HSI2C_PCLK_OFF);
+-	printf("A10 TOUCH: HSI2C PCLK gate %08x\n", v);
+-	if (!(v & A10_HSI2C_GATE_CG_VAL)) {
+-		printf("A10 TOUCH: HSI2C PCLK gate did not pass clock\n");
+-		return false;
+-	}
+-	return true;
+-}
+-
+-/*
+- * USI0 mode at 0x10032000.  The stock usi.c driver writes the live DTS
+- * value "hsi2c1" (2) at probe; the vendor i2c runtime resume writes 3
+- * (dual hsi2c0+hsi2c1) only when the register still reads zero, which the
+- * usi driver has already prevented.  Both route channel 1 to GPC2-2/3, so
+- * either works; a10touch_usi exists to test them without rebuilding.
+- */
+-static bool
+-a10_touch_usi_setup(void)
+-{
+-	uint32_t v = a10_mmio_rd(a10_touch_usi, 0);
+-
+-	printf("A10 TOUCH: USI0 mode as found %u\n", v);
+-	if (v != (uint32_t)a10_touch_usi_mode) {
+-		a10_mmio_wr(a10_touch_usi, 0, (uint32_t)a10_touch_usi_mode);
+-		delay(10);
+-		v = a10_mmio_rd(a10_touch_usi, 0);
+-	}
+-	if (v != (uint32_t)a10_touch_usi_mode) {
+-		printf("A10 TOUCH: USI0 mode %d write failed (%08x)\n",
+-		    a10_touch_usi_mode, v);
+-		return false;
+-	}
+-	return true;
+-}
+-
+-static bool
+-a10_touch_pinmux_i2c(void)
+-{
+-	uint32_t con, pud;
+-
+-	a10_pin_func(A10_GPC2_OFF, A10_TOUCH_SDA_PIN, 2);
+-	a10_pin_func(A10_GPC2_OFF, A10_TOUCH_SCL_PIN, 2);
+-	a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SDA_PIN, 0);
+-	a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SCL_PIN, 0);
+-
+-	con = a10_touch_rd(A10_GPC2_OFF + A10_PIN_CON);
+-	pud = a10_touch_rd(A10_GPC2_OFF + A10_PIN_PUD);
+-	if (((con >> (A10_TOUCH_SDA_PIN * 4u)) & 0xfu) != 2u ||
+-	    ((con >> (A10_TOUCH_SCL_PIN * 4u)) & 0xfu) != 2u ||
+-	    ((pud >> (A10_TOUCH_SDA_PIN * 2u)) & 0x3u) != 0u ||
+-	    ((pud >> (A10_TOUCH_SCL_PIN * 2u)) & 0x3u) != 0u) {
+-		printf("A10 TOUCH: GPC2 HSI2C pinmux readback %08x/%08x\n",
+-		    con, pud);
+-		return false;
+-	}
+-	return true;
+-}
+-
+-/*
+- * As-found FS1..SLA were programmed by the bootloader for this panel, so
+- * keep them when they look like the vendor's layout.  FS2[19:16] is the
+- * fixed 0xf marker; SCL high/low are the low two bytes.  If any of that
+- * is zero or all-ones the block was never programmed (or uses HS timing),
+- * and the conservative fallback is used instead: div 7 with a 496-clock
+- * SCL period is 100 kHz on a 400 MHz PERI clock and still legal (just
+- * slow) on the lowest possible source.
+- */
+-static bool
+-a10_touch_hsi2c_timing_ok(uint32_t fs1, uint32_t fs2, uint32_t fs3,
+-    uint32_t sla)
+-{
+-	uint32_t scl_h = fs2 & 0xffu;
+-	uint32_t scl_l = (fs2 >> 8) & 0xffu;
+-	uint32_t cycle = scl_h + scl_l;
+-
+-	if (fs1 == 0 || fs1 == 0xffffffffu ||
+-	    fs2 == 0 || fs2 == 0xffffffffu ||
+-	    fs3 == 0 || fs3 == 0xffffffffu) {
+-		return false;
+-	}
+-	if (((fs2 >> 16) & 0xfu) != 0xfu) {
+-		return false;
+-	}
+-	if (scl_h == 0 || scl_l == 0 || cycle < 8 || cycle > 510) {
+-		return false;
+-	}
+-	if (sla == 0 || sla > 0xffu) {
+-		return false;
+-	}
+-	return true;
+-}
+-
+-static void
+-a10_touch_hsi2c_program_timing(void)
+-{
+-	if (a10_touch_hsi2c_timing_fallback) {
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_FS1, 0xf8f8f800u);
+-		/*
+-		 * FS2[19:16] is the fixed 0xf marker (vendor
+-		 * exynos5_i2c_set_timing); SCL high/low follow it.
+-		 */
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_FS2, 0x7c0ff8f8u);
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_FS3, 0x000701f0u);
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_SLA, 0x7cu);
+-	} else {
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_FS1, a10_touch_fs1);
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_FS2, a10_touch_fs2);
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_FS3, a10_touch_fs3);
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_SLA, a10_touch_sla);
+-	}
+-}
+-
+-/*
+- * The vendor reset sequence: SW_RST, timing, CONF auto mode, master mode.
+- * INT_EN stays off between messages.  Safe to call after any error; the
+- * QCH gate must already be confirmed on.
+- */
+-static void
+-a10_touch_hsi2c_reset(void)
+-{
+-	uint32_t ctl;
+-
+-	if (a10_touch_hsi2c == 0 || !a10_touch_hsi2c_gated) {
+-		return;
+-	}
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_INT_EN, 0);
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_INT_STAT,
+-	    a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_INT_STAT));
+-
+-	ctl = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_CTL);
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_CTL, ctl | A10_HSI2C_SW_RST);
+-	delay(10);
+-	ctl = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_CTL);
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_CTL,
+-	    ctl & ~A10_HSI2C_SW_RST);
+-	delay(10);
+-
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_TIMEOUT, 0);
+-	/* A10 vendor i2c-exynos5.c uses the full 24-bit trailing count. */
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_TRAILING, 0xffffffu);
+-	a10_touch_hsi2c_program_timing();
+-	/*
+-	 * Preserve the as-found filter fields, but force fast-speed mode:
+-	 * the DTS has no samsung,hs-mode and the FS registers above are the
+-	 * fast-speed set.
+-	 */
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_CONF,
+-	    (a10_touch_conf & ~A10_HSI2C_HS_MODE) | A10_HSI2C_AUTO_MODE);
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_CTL, A10_HSI2C_MASTER);
+-}
+-
+-/*
+- * One auto-mode message.  Returns OK, NAK (address not acknowledged, which
+- * is normal while the IC boots) or ERR (timeout / transfer-state error).
+- * The caller resets the controller after every non-OK result.
+- */
+-static int
+-a10_touch_hsi2c_message(bool receive, const uint8_t *tx, uint8_t *rx,
+-    unsigned count, bool stop)
+-{
+-	uint32_t irq, last = 0, fifo, ts;
+-	unsigned done = 0;
+-	unsigned waited;
+-	bool xfer_done = false;
+-
+-	if (count == 0 || count > A10_HSI2C_FIFO_SIZE) {
+-		return A10_HSI2C_ERR;
+-	}
+-	irq = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_INT_STAT);
+-	if (irq != 0) {
+-		a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_INT_STAT, irq);
+-	}
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_FIFO_CTL,
+-	    3u | (receive ? (1u << 4) : (1u << 16)));
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_ADDR,
+-	    A10_TOUCH_ADDR << 10);
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_CTL,
+-	    A10_HSI2C_MASTER |
+-	    (receive ? A10_HSI2C_RXCHON : A10_HSI2C_TXCHON));
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_INT_EN,
+-	    A10_HSI2C_INT_EN_BASE |
+-	    (receive ? A10_HSI2C_INT_RX : A10_HSI2C_INT_TX));
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_AUTO_CONF,
+-	    count | (receive ? A10_HSI2C_READ : 0) |
+-	    (stop ? A10_HSI2C_STOP : 0) | A10_HSI2C_RUN);
+-
+-	for (waited = 0; waited < A10_HSI2C_POLL_US; waited++) {
+-		irq = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_INT_STAT);
+-		if (irq != 0) {
+-			last |= irq;
+-			a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_INT_STAT, irq);
+-		}
+-		if (irq & A10_HSI2C_INT_CHK_STATE) {
+-			ts = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_TRANS);
+-			a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_INT_EN, 0);
+-			if (ts & (A10_HSI2C_NO_DEV |
+-			    A10_HSI2C_NO_DEV_ACK)) {
+-				return A10_HSI2C_NAK;
+-			}
+-			if (a10_touch_hsi2c_logged < 8) {
+-				a10_touch_hsi2c_logged++;
+-				printf("A10 TOUCH: HSI2C %s %u/%u error "
+-				    "int=%08x trans=%08x fifo=%08x\n",
+-				    receive ? "rx" : "tx", done, count, last,
+-				    ts, a10_mmio_rd(a10_touch_hsi2c,
+-				    A10_HSI2C_FIFO_STAT));
+-			}
+-			return A10_HSI2C_ERR;
+-		}
+-		if (irq & A10_HSI2C_INT_DONE) {
+-			xfer_done = true;
+-		}
+-		if (receive) {
+-			for (;;) {
+-				fifo = a10_mmio_rd(a10_touch_hsi2c,
+-				    A10_HSI2C_FIFO_STAT);
+-				if (done >= count ||
+-				    A10_HSI2C_RX_FIFO_LVL(fifo) == 0) {
+-					break;
+-				}
+-				rx[done++] = (uint8_t)a10_mmio_rd(
+-				    a10_touch_hsi2c, A10_HSI2C_RX_DATA);
+-			}
+-		} else {
+-			for (;;) {
+-				fifo = a10_mmio_rd(a10_touch_hsi2c,
+-				    A10_HSI2C_FIFO_STAT);
+-				if (done >= count ||
+-				    (fifo & A10_HSI2C_TX_FIFO_FULL)) {
+-					break;
+-				}
+-				a10_mmio_wr(a10_touch_hsi2c,
+-				    A10_HSI2C_TX_DATA, tx[done++]);
+-			}
+-		}
+-		if (done == count && (xfer_done || (receive && stop))) {
+-			a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_INT_EN, 0);
+-			if (!stop) {
+-				return A10_HSI2C_OK;
+-			}
+-			/* Wait for the STOP (MASTER_BUSY clear). */
+-			for (unsigned n = 0;
+-			    n < A10_HSI2C_STOP_POLL_US; n++) {
+-				if (!(a10_mmio_rd(a10_touch_hsi2c,
+-				    A10_HSI2C_TRANS) &
+-				    A10_HSI2C_MASTER_BUSY)) {
+-					return A10_HSI2C_OK;
+-				}
+-				delay(1);
+-			}
+-			if (a10_touch_hsi2c_logged < 8) {
+-				a10_touch_hsi2c_logged++;
+-				printf("A10 TOUCH: HSI2C %s %u/%u stop "
+-				    "timeout trans=%08x\n",
+-				    receive ? "rx" : "tx", done, count,
+-				    a10_mmio_rd(a10_touch_hsi2c,
+-				    A10_HSI2C_TRANS));
+-			}
+-			return A10_HSI2C_ERR;
+-		}
+-		delay(1);
+-	}
+-
+-	if (a10_touch_hsi2c_logged < 8) {
+-		a10_touch_hsi2c_logged++;
+-		printf("A10 TOUCH: HSI2C %s %u/%u timeout int=%08x "
+-		    "trans=%08x fifo=%08x\n", receive ? "rx" : "tx", done,
+-		    count, last, a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_TRANS),
+-		    a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_FIFO_STAT));
+-	}
+-	a10_mmio_wr(a10_touch_hsi2c, A10_HSI2C_INT_EN, 0);
+-	return A10_HSI2C_ERR;
+-}
+-
+-static void
+-a10_touch_hsi2c_switch_bitbang(const char *why)
+-{
+-	printf("A10 TOUCH: HSI2C %s, switching to bit-bang\n", why);
+-	if (a10_touch_hsi2c != 0 && a10_touch_hsi2c_gated) {
+-		a10_touch_hsi2c_reset();
+-	}
+-	a10_touch_bus = A10_TOUCH_BUS_BITBANG;
+-	a10_touch_hsi2c_errors = 0;
+-	a10_touch_drop_all();
+-	/* Hand the pins back to the open-drain bit-bang driver. */
+-	a10_touch_release(A10_TOUCH_SDA_PIN);
+-	a10_touch_release(A10_TOUCH_SCL_PIN);
+-	a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SDA_PIN, 3);
+-	a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SCL_PIN, 3);
+-	a10_touch_recover();
+-}
+-
+-static bool
+-a10_touch_hsi2c_result(int result)
+-{
+-	if (result == A10_HSI2C_OK) {
+-		a10_touch_hsi2c_errors = 0;
+-		return true;
+-	}
+-	if (result == A10_HSI2C_NAK) {
+-		/*
+-		 * Not a transport failure: the IC NAKs until it has booted
+-		 * and after a watchdog reset.  Just leave the controller in
+-		 * a clean state for the next attempt.
+-		 */
+-		a10_touch_hsi2c_reset();
+-		return false;
+-	}
+-
+-	a10_touch_hsi2c_errors++;
+-	if (!a10_touch_hsi2c_timing_fallback) {
+-		a10_touch_hsi2c_timing_fallback = true;
+-		printf("A10 TOUCH: HSI2C timeout/error, trying fallback "
+-		    "timing\n");
+-	}
+-	a10_touch_hsi2c_reset();
+-	if (a10_touch_hsi2c_errors >= 3 &&
+-	    a10_touch_bus_arg != A10_TOUCH_BUS_HSI2C) {
+-		a10_touch_hsi2c_switch_bitbang("repeated transfer errors");
+-	}
+-	return false;
+-}
+-
+-static bool
+-a10_touch_hsi2c_write(const uint8_t *buf, int len)
+-{
+-	int result;
+-
+-	if (a10_touch_hsi2c == 0 || !a10_touch_hsi2c_gated ||
+-	    len <= 0 || (unsigned)len > A10_HSI2C_FIFO_SIZE) {
+-		return false;
+-	}
+-	result = a10_touch_hsi2c_message(false, buf, NULL, (unsigned)len,
+-	    true);
+-	return a10_touch_hsi2c_result(result);
+-}
+-
+-static bool
+-a10_touch_hsi2c_read(uint8_t reg, uint8_t *buf, int len)
+-{
+-	int result;
+-
+-	if (a10_touch_hsi2c == 0 || !a10_touch_hsi2c_gated ||
+-	    buf == NULL || len <= 0 ||
+-	    (unsigned)len > A10_HSI2C_FIFO_SIZE) {
+-		return false;
+-	}
+-	result = a10_touch_hsi2c_message(false, &reg, NULL, 1, false);
+-	if (result == A10_HSI2C_OK) {
+-		result = a10_touch_hsi2c_message(true, NULL, buf,
+-		    (unsigned)len, true);
+-	}
+-	return a10_touch_hsi2c_result(result);
+-}
+-
+-/*
+- * Re-arm after a power cycle: the bit-bang recovery in
+- * a10_touch_power_cycle() put GPC2 back into GPIO mode, so restore the
+- * HSI2C pinmux before resetting the controller.
+- */
+-static bool
+-a10_touch_hsi2c_arm(void)
+-{
+-	if (a10_touch_hsi2c == 0 || !a10_touch_hsi2c_gated) {
+-		return false;
+-	}
+-	if (!a10_touch_pinmux_i2c()) {
+-		return false;
+-	}
+-	a10_touch_hsi2c_reset();
+-	return true;
+-}
+-
+-static bool
+-a10_touch_hsi2c_probe(void)
+-{
+-	/* Mandatory: never touch A10 PMU/PERI MMIO under QEMU. */
+-	if (!a10_touch_hsi2c_platform_ok()) {
+-		return false;
+-	}
+-	a10_touch_qch = ml_io_map(A10_HSI2C_QCH_PA, A10_HSI2C_QCH_SIZE);
+-	a10_touch_usi = ml_io_map(A10_HSI2C_USI_PA, A10_HSI2C_MMIO_SIZE);
+-	a10_touch_hsi2c = ml_io_map(A10_HSI2C_PA, A10_HSI2C_MMIO_SIZE);
+-	if (a10_touch_qch == 0 || a10_touch_usi == 0 ||
+-	    a10_touch_hsi2c == 0) {
+-		printf("A10 TOUCH: HSI2C MMIO map failed (%lx/%lx/%lx)\n",
+-		    (unsigned long)a10_touch_qch,
+-		    (unsigned long)a10_touch_usi,
+-		    (unsigned long)a10_touch_hsi2c);
+-		return false;
+-	}
+-	if (!a10_touch_qch_on()) {
+-		return false;
+-	}
+-	a10_touch_hsi2c_gated = true;
+-
+-	/*
+-	 * Only now is the controller clock running; everything below this
+-	 * point is a read or write at 0x13930000.
+-	 */
+-	if (!a10_touch_usi_setup()) {
+-		a10_touch_hsi2c_gated = false;
+-		return false;
+-	}
+-	a10_touch_fs1 = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_FS1);
+-	a10_touch_fs2 = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_FS2);
+-	a10_touch_fs3 = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_FS3);
+-	a10_touch_sla = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_SLA);
+-	a10_touch_conf = a10_mmio_rd(a10_touch_hsi2c, A10_HSI2C_CONF);
+-	if (!a10_touch_hsi2c_timing_ok(a10_touch_fs1, a10_touch_fs2,
+-	    a10_touch_fs3, a10_touch_sla)) {
+-		printf("A10 TOUCH: HSI2C timing not usable "
+-		    "(%08x %08x %08x %08x), fallback\n", a10_touch_fs1,
+-		    a10_touch_fs2, a10_touch_fs3, a10_touch_sla);
+-		a10_touch_hsi2c_timing_fallback = true;
+-	}
+-	if (!a10_touch_pinmux_i2c()) {
+-		a10_touch_hsi2c_gated = false;
+-		return false;
+-	}
+-	a10_touch_hsi2c_reset();
+-	printf("A10 TOUCH: HSI2C ready at 0x%08x, timing %s\n",
+-	    A10_HSI2C_PA,
+-	    a10_touch_hsi2c_timing_fallback ? "fallback" : "as-found");
+-	return true;
+-}
+-
+-/*
+- * Bring the active transport back after the IC rail was toggled or a
+- * bring-up attempt failed.  a10_touch_recover() drives the pins as GPIO, so
+- * HSI2C needs its pinmux and controller re-armed; bit-bang just needs the
+- * pins released.  In auto mode a failed HSI2C re-arm drops to bit-bang; in
+- * a10touch_bus=1 mode the failure is reported so the caller retries HSI2C.
+- */
+-static bool
+-a10_touch_bus_rearm(const char *why)
+-{
+-	if (a10_touch_bus != A10_TOUCH_BUS_HSI2C) {
+-		a10_touch_release(A10_TOUCH_SDA_PIN);
+-		a10_touch_release(A10_TOUCH_SCL_PIN);
+-		a10_touch_recover();
+-		return true;
+-	}
+-	if (a10_touch_hsi2c_arm()) {
+-		return true;
+-	}
+-	printf("A10 TOUCH: HSI2C re-arm failed (%s)\n", why);
+-	if (a10_touch_bus_arg == A10_TOUCH_BUS_HSI2C) {
+-		return false;
+-	}
+-	a10_touch_hsi2c_switch_bitbang("re-arm failed");
+-	return true;
+-}
+-
+-/*
+- * A bit-banged transaction is at most nine bytes (register + eight data),
+- * about one millisecond at 100 kHz.  Keep the thread on the CPU for that
+- * long: the IC resets its I2C state machine when SCL stays low across a
+- * context switch, and the next transfer then lands mid-byte.  HSI2C is
+- * hardware-timed and needs no such protection.
+- */
+-static bool
+-a10_i2c_write(uint8_t addr, const uint8_t *buf, int len)
+-{
+-	bool ok;
+-
+-	if (a10_touch_bus == A10_TOUCH_BUS_SIM) {
+-		if (addr != A10_TOUCH_ADDR) {
+-			return false;
+-		}
+-		return a10_touch_sim_write(buf, len);
+-	}
+-	if (a10_touch_bus == A10_TOUCH_BUS_HSI2C) {
+-		if (addr != A10_TOUCH_ADDR) {
+-			return false;
+-		}
+-		return a10_touch_hsi2c_write(buf, len);
+-	}
+-	disable_preemption();
+-	ok = a10_i2c_write_locked(addr, buf, len);
+-	enable_preemption();
+-	return ok;
+-}
+-
+-static bool
+-a10_i2c_read(uint8_t addr, uint8_t reg, uint8_t *buf, int len)
+-{
+-	bool ok;
+-
+-	if (a10_touch_bus == A10_TOUCH_BUS_SIM) {
+-		if (addr != A10_TOUCH_ADDR) {
+-			return false;
+-		}
+-		return a10_touch_sim_read(reg, buf, len);
+-	}
+-	if (a10_touch_bus == A10_TOUCH_BUS_HSI2C) {
+-		if (addr != A10_TOUCH_ADDR) {
+-			return false;
+-		}
+-		return a10_touch_hsi2c_read(reg, buf, len);
+-	}
+-	disable_preemption();
+-	ok = a10_i2c_read_locked(addr, reg, buf, len);
+-	enable_preemption();
+-	return ok;
+-}
+-
+ /* ---- sec_ts protocol --------------------------------------------------- */
+ 
+ static bool
+@@ -1297,7 +378,7 @@ sec_ts_write(uint8_t reg, const uint8_t *data, int len)
+ {
+ 	uint8_t buf[4];
+ 
+-	if (len < 0 || (unsigned)len >= sizeof(buf)) {
++	if (len > (int)sizeof(buf)) {
+ 		return false;
+ 	}
+ 	buf[0] = reg;
+@@ -1368,170 +449,71 @@ a10_touch_drop_all(void)
+ 	}
+ }
+ 
+-static bool
+-a10_touch_power_cycle(void)
+-{
+-	printf("A10 TOUCH: power-cycling tsp_ldo_en (GPG2-1)\n");
+-	a10_touch_ldo(0);
+-	a10_touch_wait_ms(40);
+-	/* The IC is off; make sure no slave is still holding SDA. */
+-	a10_touch_recover();
+-	a10_touch_ldo(1);
+-	a10_touch_wait_ms(120);
+-	/*
+-	 * The recovery above left GPC2 in GPIO mode and the controller was
+-	 * reset behind the HSI2C pinmux, so re-arm the transport once the
+-	 * rail is up.  The IC is given its full boot time by the caller's
+-	 * wait_app_mode() loop.
+-	 */
+-	if (!a10_touch_bus_rearm("power cycle")) {
+-		a10_touch_dump_gpio("power-on, no transport");
+-		return false;
+-	}
+-	a10_touch_dump_gpio("power-on");
+-	return true;
+-}
+-
+-/*
+- * After power-on the IC runs its own boot and then reports app mode.  The
+- * boot-complete event is a status event: byte 0 = 0x09 (status, INFO),
+- * byte 1 = 0x00 (ack), byte 2 = 0x20 (app mode).  Reading 0x55 is the
+- * authoritative check; the event only tells us the queue is alive.
+- */
+-/*
+- * The IC answers SEC_TS_READ_BOOT_STATUS (0x55) once after it boots; a second
+- * read NAKs.  probe82 showed the wait loop getting 0x20 and the check right
+- * after it getting no answer at all, so the driver power-cycled the panel
+- * forever (469 times in one session) and touch was dead.  Remember what the
+- * wait loop saw instead of asking again.
+- */
+-static uint8_t a10_touch_boot_status;
+-
+-static bool
+-a10_touch_wait_app_mode(unsigned ms)
+-{
+-	uint8_t e[A10_TOUCH_EVENT_SIZE];
+-	uint8_t boot = 0;
+-	unsigned waited = 0;
+-	bool saw_boot = false;
+-
+-	while (waited < ms) {
+-		if (sec_ts_read(SEC_TS_READ_ONE_EVENT, e, sizeof(e)) &&
+-		    e[0] != 0) {
+-			int eid = e[0] & 0x3;
+-			int stype = (e[0] >> 2) & 0xf;
+-
+-			if (a10_touch_debug) {
+-				printf("A10 TOUCH: boot ev %02x %02x %02x\n",
+-				    e[0], e[1], e[2]);
+-			}
+-			if (eid == SEC_TS_EVENT_STATUS &&
+-			    stype == SEC_TS_STYPE_INFO &&
+-			    e[1] == SEC_TS_ACK_BOOT_COMPLETE) {
+-				saw_boot = true;
+-			}
+-		}
+-		if (sec_ts_read(SEC_TS_READ_BOOT_STATUS, &boot, 1) &&
+-		    boot == SEC_TS_STATUS_APP_MODE) {
+-			a10_touch_boot_status = boot;
+-			printf("A10 TOUCH: app mode after %u ms%s\n", waited,
+-			    saw_boot ? " (boot event seen)" : "");
+-			return true;
+-		}
+-		if (a10_touch_boot_status == SEC_TS_STATUS_APP_MODE) {
+-			/* Already known from before a bus glitch; do not ask. */
+-			return true;
+-		}
+-		a10_touch_wait_ms(20);
+-		waited += 20;
+-	}
+-	printf("A10 TOUCH: no app mode after %u ms (boot status %02x)\n",
+-	    ms, boot);
+-	return false;
+-}
+-
+ static bool
+ a10_touch_bringup(void)
+ {
+ 	uint8_t id[5] = { 0, 0, 0, 0, 0 };
+-	uint8_t fw = 0;
+ 	uint8_t boot = 0;
+ 	uint8_t ts[4] = { 0, 0, 0, 0 };
+-	const uint8_t func[2] = { SEC_TS_DEFAULT_SETFUNC, 0 };
++	bool ok;
+ 
+-	if (a10_touch_bus == A10_TOUCH_BUS_SIM) {
+-		/* The model is always powered and in app mode. */
++	if (!a10_touch_powered) {
++		printf("A10 TOUCH: power-cycling tsp_ldo_en (GPG2-1)\n");
++		a10_touch_ldo(0);
++		a10_touch_wait_ms(30);
++		a10_touch_ldo(1);
++		a10_touch_wait_ms(150);
+ 		a10_touch_powered = true;
+-		a10_touch_reset = 0;
+-	} else {
+-		if (!a10_touch_powered) {
+-			a10_touch_boot_status = 0;
+-			/* The rail is on even if only the transport re-arm failed. */
+-			a10_touch_powered = true;
+-			if (!a10_touch_power_cycle()) {
+-				return false;
+-			}
+-		} else if (!a10_touch_bus_rearm("bring-up retry")) {
+-			return false;
+-		}
+-		if (a10_touch_reset) {
+-			a10_touch_reset = 0;
+-			a10_touch_boot_status = 0;
+-			if (!a10_touch_power_cycle()) {
+-				return false;
+-			}
++		a10_touch_dump_gpio("power-on");
++	}
++	ok = sec_ts_read(SEC_TS_READ_ID, id, sizeof(id));
++	if (ok && !a10_touch_id_valid(id)) {
++		printf("A10 TOUCH: blank ID %02x %02x %02x %02x %02x\n",
++		    id[0], id[1], id[2], id[3], id[4]);
++		ok = false;
++	}
++	if (a10_touch_reset) {
++		printf("A10 TOUCH: forcing SW_RESET\n");
++		sec_ts_write(SEC_TS_CMD_SW_RESET, NULL, 0);
++		a10_touch_wait_ms(150);
++		ok = false;
++	} else if (!ok) {
++		printf("A10 TOUCH: no valid ID at 0x%02x, sending SW_RESET\n",
++		    A10_TOUCH_ADDR);
++		sec_ts_write(SEC_TS_CMD_SW_RESET, NULL, 0);
++		a10_touch_wait_ms(150);
++	}
++	for (int i = 0; i < 20 && !ok; i++) {
++		ok = sec_ts_read(SEC_TS_READ_ID, id, sizeof(id)) &&
++		    a10_touch_id_valid(id);
++		if (!ok) {
++			a10_touch_wait_ms(50);
+ 		}
+ 	}
+-	if (!a10_touch_wait_app_mode(1500)) {
++	if (!ok) {
++		printf("A10 TOUCH: IC does not respond\n");
+ 		return false;
+ 	}
+-	if (!sec_ts_read(SEC_TS_READ_DEVICE_ID, id, sizeof(id))) {
+-		printf("A10 TOUCH: device ID read NAK\n");
+-		return false;
+-	}
+-	printf("A10 TOUCH: device ID %02x %02x %02x %02x %02x\n",
++	printf("A10 TOUCH: ID %02x %02x %02x %02x %02x\n",
+ 	    id[0], id[1], id[2], id[3], id[4]);
+-	if (!a10_touch_id_valid(id)) {
+-		printf("A10 TOUCH: implausible device ID\n");
+-		return false;
+-	}
+-	if (sec_ts_read(SEC_TS_READ_FW_INTEGRITY, &fw, 1)) {
+-		printf("A10 TOUCH: fw integrity %02x\n", fw);
++	/* A reset or a lost byte drops any contact that was held. */
++	a10_touch_drop_all();
++	if (sec_ts_read(SEC_TS_READ_BOOT_STATUS, &boot, 1)) {
++		printf("A10 TOUCH: boot status %02x\n", boot);
+ 	}
+-	boot = a10_touch_boot_status;
+-	printf("A10 TOUCH: boot status %02x (cached)\n", boot);
+ 	if (sec_ts_read(SEC_TS_READ_TS_STATUS, ts, sizeof(ts))) {
+ 		printf("A10 TOUCH: ts status %02x %02x %02x %02x\n",
+ 		    ts[0], ts[1], ts[2], ts[3]);
+ 	}
+-	if (boot != SEC_TS_STATUS_APP_MODE) {
+-		printf("A10 TOUCH: not in app mode (%02x)\n", boot);
+-		return false;
+-	}
+-	/*
+-	 * This is the step the old driver missed: the stock probe sets the
+-	 * touch/palm/wet function mask before enabling the sense channel.
+-	 */
+-	if (!sec_ts_write(SEC_TS_CMD_SET_TOUCHFUNC, func, sizeof(func))) {
+-		printf("A10 TOUCH: set-touch-function NAK\n");
+-		return false;
++	/* Drop anything stale and turn the sense channel on. */
++	if (!sec_ts_write(SEC_TS_CMD_CLEAR_EVENT, NULL, 0)) {
++		printf("A10 TOUCH: clear-event NAK\n");
+ 	}
+ 	if (!sec_ts_write(SEC_TS_CMD_SENSE_ON, NULL, 0)) {
+ 		printf("A10 TOUCH: sense-on NAK\n");
+-		return false;
+ 	}
+ 	a10_touch_wait_ms(30);
+-	/* Discard the status events the IC queued while booting. */
+ 	sec_ts_write(SEC_TS_CMD_CLEAR_EVENT, NULL, 0);
+-	for (int i = 0; i < 8; i++) {
+-		uint8_t e[A10_TOUCH_EVENT_SIZE];
+-
+-		if (!sec_ts_read(SEC_TS_READ_ONE_EVENT, e, sizeof(e)) ||
+-		    e[0] == 0) {
+-			break;
+-		}
+-	}
+-	a10_touch_drop_all();
+ 	return true;
+ }
+ 
+@@ -1555,7 +537,7 @@ a10_touch_event(const uint8_t *e, unsigned *events)
+ 		printf("A10 TOUCH: ev %02x %02x %02x %02x %02x %02x %02x %02x\n",
+ 		    e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
+ 	}
+-	if (eid == SEC_TS_EVENT_COORDINATE) {
++	if (eid == 0) { /* coordinate event */
+ 		a10_touch_coord(e, &x, &y, &tid, &action);
+ 		if (tid < 1 || tid > A10_TOUCH_FINGERS) {
+ 			return;
+@@ -1573,42 +555,22 @@ a10_touch_event(const uint8_t *e, unsigned *events)
+ 		}
+ 		return;
+ 	}
+-	if (eid == SEC_TS_EVENT_STATUS) {
+-		int stype = (e[0] >> 2) & 0xf;
+-
+-		if (a10_touch_debug && e[1] != 0) {
+-			printf("A10 TOUCH: status %02x %02x %02x %02x %02x %02x\n",
+-			    e[1], e[2], e[3], e[4], e[5], e[6]);
+-		}
+-		/*
+-		 * The IC reboots after a watchdog or ESD event and then sends
+-		 * the same boot-complete status.  Put it back into app mode;
+-		 * otherwise it acknowledges the bus but reports no touches.
+-		 */
+-		if (stype == SEC_TS_STYPE_INFO &&
+-		    e[1] == SEC_TS_ACK_BOOT_COMPLETE && e[2] == 0x20) {
+-			const uint8_t func[2] = { SEC_TS_DEFAULT_SETFUNC, 0 };
+-
+-			printf("A10 TOUCH: IC rebooted, restoring app mode\n");
+-			a10_touch_drop_all();
+-			sec_ts_write(SEC_TS_CMD_SET_TOUCHFUNC, func,
+-			    sizeof(func));
+-			sec_ts_write(SEC_TS_CMD_SENSE_ON, NULL, 0);
+-		}
++	/* Status events: only the interesting ones, and only when debugging. */
++	if (eid == 1 && a10_touch_debug && e[1] != 0) {
++		printf("A10 TOUCH: status %02x %02x %02x %02x %02x %02x\n",
++		    e[1], e[2], e[3], e[4], e[5], e[6]);
+ 	}
+ }
+ 
+ /*
+  * Read and dispatch one batch.  Returns false when the bus did not ACK.
+- * Events are read one at a time so every transaction stays short enough
+- * for the preemption-disabled window.
+  */
+ static bool
+ a10_touch_poll(unsigned *events, unsigned *errors)
+ {
+ 	uint8_t e[A10_TOUCH_EVENT_SIZE];
++	uint8_t more[A10_TOUCH_MAX_EVENTS * A10_TOUCH_EVENT_SIZE];
+ 	int left;
+-	int total = 0;
+ 
+ 	if (!sec_ts_read(SEC_TS_READ_ONE_EVENT, e, sizeof(e))) {
+ 		(*errors)++;
+@@ -1618,34 +580,22 @@ a10_touch_poll(unsigned *events, unsigned *errors)
+ 	if (e[0] == 0) {
+ 		return true; /* queue empty */
+ 	}
+-	for (;;) {
+-		left = e[7] & 0x3fu;
+-		if (left > A10_TOUCH_MAX_EVENTS - 1) {
+-			printf("A10 TOUCH: event queue overflow (%d), clearing\n",
+-			    left);
+-			sec_ts_write(SEC_TS_CMD_CLEAR_EVENT, NULL, 0);
+-			a10_touch_wait_ms(5);
+-			a10_touch_drop_all();
+-			return true;
+-		}
+-		if ((e[0] & 0x3) == 3) {
+-			/* Reserved event id: the read lost bit alignment. */
+-			printf("A10 TOUCH: invalid event %02x, clearing\n", e[0]);
+-			sec_ts_write(SEC_TS_CMD_CLEAR_EVENT, NULL, 0);
+-			a10_touch_drop_all();
+-			return true;
+-		}
+-		a10_touch_event(e, events);
+-		total++;
+-		if (left == 0 || total >= A10_TOUCH_MAX_EVENTS - 1) {
+-			break;
+-		}
+-		if (!sec_ts_read(SEC_TS_READ_ONE_EVENT, e, sizeof(e))) {
++	left = e[7] & 0x3fu;
++	if (left > A10_TOUCH_MAX_EVENTS - 1) {
++		printf("A10 TOUCH: event queue overflow (%d)\n", left);
++		sec_ts_write(SEC_TS_CMD_CLEAR_EVENT, NULL, 0);
++		a10_touch_drop_all();
++		return true;
++	}
++	a10_touch_event(e, events);
++	if (left > 0) {
++		if (!sec_ts_read(SEC_TS_READ_ALL_EVENT, more,
++		    left * A10_TOUCH_EVENT_SIZE)) {
+ 			(*errors)++;
+ 			return false;
+ 		}
+-		if (e[0] == 0) {
+-			break;
++		for (int i = 0; i < left; i++) {
++			a10_touch_event(more + i * A10_TOUCH_EVENT_SIZE, events);
+ 		}
+ 	}
+ 	return true;
+@@ -1658,66 +608,25 @@ a10_touch_thread(void *arg, wait_result_t result)
+ 	unsigned events = 0;
+ 	unsigned errors = 0;
+ 	unsigned ticks = 0;
+-	unsigned fails = 0;
+-	unsigned hsi2c_fails = 0;
+-	unsigned sim_polls = 0;
+ 
+ 	(void)arg;
+ 	(void)result;
+-	printf("A10 TOUCH: polling %s at 0x%02x over %s every %d ms, "
+-	    "half-us %d\n",
+-	    a10_touch_bus == A10_TOUCH_BUS_SIM ? "model" : "GPC2-2/3",
+-	    A10_TOUCH_ADDR,
+-	    a10_touch_bus == A10_TOUCH_BUS_HSI2C ? "HSI2C" :
+-	    a10_touch_bus == A10_TOUCH_BUS_SIM ? "sec_ts model" : "bit-bang",
+-	    a10_touch_ms, a10_touch_half_us);
++	printf("A10 TOUCH: polling GPC2-2/3 at 0x%02x every %d ms, half-us %d\n",
++	    A10_TOUCH_ADDR, a10_touch_ms, a10_touch_half_us);
+ 	for (;;) {
+ 		if (!up) {
+ 			up = a10_touch_bringup();
+ 			if (!up) {
+-				/*
+-				 * HSI2C can fail for reasons the IC-side retry
+-				 * cannot fix (clock gate, USI routing, timing).
+-				 * Three complete bring-ups is several seconds of
+-				 * NAKs; at that point drop to the proven
+-				 * bit-bang transport unless the user asked for
+-				 * HSI2C only.
+-				 */
+-				if (a10_touch_bus == A10_TOUCH_BUS_HSI2C &&
+-				    ++hsi2c_fails >= 3 &&
+-				    a10_touch_bus_arg != A10_TOUCH_BUS_HSI2C) {
+-					a10_touch_hsi2c_switch_bitbang(
+-					    "three failed bring-ups");
+-					hsi2c_fails = 0;
+-				}
+-				/*
+-				 * probe82: the IC answers 0x55 once, so an
+-				 * unconditional re-power turned one failed check
+-				 * into 469 LDO cycles and the bus never settled.
+-				 * Retry on the live bus and re-power only every
+-				 * fifth failure.
+-				 */
+-				if (++fails % 5 == 0) {
+-					printf("A10 TOUCH: %u failed bring-ups, "
+-					    "re-powering\n", fails);
+-					a10_touch_powered = false;
+-				}
+-				a10_touch_wait_ms(1000);
++				a10_touch_wait_ms(500);
+ 				continue;
+ 			}
+-			fails = 0;
+-			hsi2c_fails = 0;
+ 			printf("A10 TOUCH: ready\n");
+-			errors = 0;
+-			ticks = 0;
+ 		}
+ 		if (!a10_touch_poll(&events, &errors)) {
+ 			if (errors == 1) {
+-				printf("A10 TOUCH: I2C error\n");
++				printf("A10 TOUCH: I2C error, re-initialising\n");
+ 			}
+-			if (errors >= 3) {
+-				printf("A10 TOUCH: bus lost, re-initialising\n");
+-				a10_touch_drop_all();
++			if (errors >= 5) {
+ 				up = false;
+ 				errors = 0;
+ 			}
+@@ -1728,33 +637,21 @@ a10_touch_thread(void *arg, wait_result_t result)
+ 			ticks = 0;
+ 			printf("A10 TOUCH: heartbeat events=%u\n", events);
+ 		}
+-		if (a10_touch_bus == A10_TOUCH_BUS_SIM) {
+-			/*
+-			 * The stand starts before bsd_init, where a timed
+-			 * block never wakes.  Run a fixed number of polls so
+-			 * the scripted press/move/release and tap reach the
+-			 * HID service, then park the thread for good.
+-			 */
+-			if (++sim_polls >= A10_TOUCH_SIM_POLLS) {
+-				printf("A10 TOUCH: model self-test done, "
+-				    "%u events after %u polls\n",
+-				    events, sim_polls);
+-				(void)assert_wait(&a10_touch_chan,
+-				    THREAD_UNINT);
+-				thread_block(THREAD_CONTINUE_NULL);
+-				sim_polls = 0;
+-			}
+-			continue;
+-		}
+ 		a10_touch_wait_ms((unsigned)a10_touch_ms);
+ 	}
+ }
+ 
++/* 0174: stub; SweetHID (0171) still references this symbol. */
++void a10_touch_qemu_start(void);
++void
++a10_touch_qemu_start(void)
++{
++}
++
+ void
+ a10_touch_init(void)
+ {
+ 	int enabled = 1;
+-	int sim = 0;
+ 	thread_t thread;
+ 	kern_return_t kr;
+ 
+@@ -1771,11 +668,7 @@ a10_touch_init(void)
+ 	    sizeof(a10_touch_reset));
+ 	(void)PE_parse_boot_argn("a10touch_half_us", &a10_touch_half_us,
+ 	    sizeof(a10_touch_half_us));
+-	(void)PE_parse_boot_argn("a10touch_bus", &a10_touch_bus_arg,
+-	    sizeof(a10_touch_bus_arg));
+-	(void)PE_parse_boot_argn("a10touch_sim", &sim, sizeof(sim));
+-	(void)PE_parse_boot_argn("a10touch_usi", &a10_touch_usi_mode,
+-	    sizeof(a10_touch_usi_mode));
++	printf("A10 TOUCH: driver lama pra-0156 (patch 0174)\n");
+ 	if (!enabled) {
+ 		printf("A10 TOUCH: disabled (a10touch=0)\n");
+ 		return;
+@@ -1786,74 +679,18 @@ a10_touch_init(void)
+ 	if (a10_touch_half_us < 1 || a10_touch_half_us > 200) {
+ 		a10_touch_half_us = A10_TOUCH_HALF_US;
+ 	}
+-	if (a10_touch_bus_arg < A10_TOUCH_BUS_AUTO ||
+-	    a10_touch_bus_arg > A10_TOUCH_BUS_BITBANG) {
+-		a10_touch_bus_arg = A10_TOUCH_BUS_AUTO;
+-	}
+-	if (sim) {
+-		a10_touch_bus_arg = A10_TOUCH_BUS_SIM;
+-	}
+-	if (a10_touch_usi_mode != A10_USI_HSI2C1_SINGLE &&
+-	    a10_touch_usi_mode != A10_USI_HSI2C0_HSI2C1_DUAL) {
+-		a10_touch_usi_mode = A10_USI_HSI2C1_SINGLE;
+-	}
+-	if (a10_touch_bus_arg == A10_TOUCH_BUS_SIM) {
+-		/*
+-		 * QEMU stand: no A10 pinctrl or HSI2C exists on virt, so
+-		 * every transport access would be an external abort.  The
+-		 * model provides the sec_ts register interface instead.
+-		 */
+-		a10_touch_bus = A10_TOUCH_BUS_SIM;
+-		a10_touch_sim_reset();
+-		printf("A10 TOUCH: in-kernel sec_ts model (a10touch_sim=1)\n");
+-	} else {
+-		a10_touch_gpio = ml_io_map(A10_TOUCH_GPIO_PA,
+-		    A10_TOUCH_GPIO_SIZE);
+-		if (a10_touch_gpio == 0) {
+-			printf("A10 TOUCH: pinctrl MMIO mapping failed\n");
+-			return;
+-		}
+-		/* Idle-high open drain with internal pull-ups; board has its own. */
+-		a10_touch_release(A10_TOUCH_SDA_PIN);
+-		a10_touch_release(A10_TOUCH_SCL_PIN);
+-		a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SDA_PIN, 3);
+-		a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SCL_PIN, 3);
+-		a10_touch_recover();
+-		a10_touch_dump_gpio("init");
+-
+-		/*
+-		 * Select the transport.  Auto and HSI2C-only try the real
+-		 * controller first; the 62.5 MHz timebase check keeps QEMU
+-		 * away from the A10 PMU/PERI addresses before any of their
+-		 * MMIO is touched.
+-		 */
+-		a10_touch_bus = A10_TOUCH_BUS_BITBANG;
+-		if (a10_touch_bus_arg != A10_TOUCH_BUS_BITBANG) {
+-			if (a10_touch_hsi2c_probe()) {
+-				a10_touch_bus = A10_TOUCH_BUS_HSI2C;
+-			} else {
+-				/*
+-				 * The probe programs the GPC2 pinmux before
+-				 * its last readback check, so restore the
+-				 * bit-bang setup even when it failed late.
+-				 */
+-				a10_touch_release(A10_TOUCH_SDA_PIN);
+-				a10_touch_release(A10_TOUCH_SCL_PIN);
+-				a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SDA_PIN, 3);
+-				a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SCL_PIN, 3);
+-				a10_touch_recover();
+-				if (a10_touch_bus_arg == A10_TOUCH_BUS_HSI2C) {
+-					printf("A10 TOUCH: HSI2C requested but "
+-					    "probe failed, bit-bang until next "
+-					    "boot\n");
+-				}
+-			}
+-		}
++	a10_touch_gpio = ml_io_map(A10_TOUCH_GPIO_PA, A10_TOUCH_GPIO_SIZE);
++	if (a10_touch_gpio == 0) {
++		printf("A10 TOUCH: pinctrl MMIO mapping failed\n");
++		return;
+ 	}
+-	printf("A10 TOUCH: transport %s (bus=%d usi=%d)\n",
+-	    a10_touch_bus == A10_TOUCH_BUS_HSI2C ? "HSI2C" :
+-	    a10_touch_bus == A10_TOUCH_BUS_SIM ? "sec_ts model" : "bit-bang",
+-	    a10_touch_bus_arg, a10_touch_usi_mode);
++	/* Idle-high open drain with internal pull-ups; the board has its own. */
++	a10_touch_release(A10_TOUCH_SDA_PIN);
++	a10_touch_release(A10_TOUCH_SCL_PIN);
++	a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SDA_PIN, 3);
++	a10_pin_pud(A10_GPC2_OFF, A10_TOUCH_SCL_PIN, 3);
++	a10_touch_recover();
++	a10_touch_dump_gpio("init");
+ 
+ 	kr = kernel_thread_start(a10_touch_thread, NULL, &thread);
+ 	if (kr == KERN_SUCCESS) {
+@@ -1862,23 +699,4 @@ a10_touch_init(void)
+ 		printf("A10 TOUCH: kernel_thread_start failed %d\n", kr);
+ 	}
+ }
+-
+-/*
+- * QEMU stand entry.  A short QEMU run reaches HID registration but not
+- * bsd_init/sweet_emmc_rootdev, so the model is started from
+- * SweetHIDTouch::start() instead.  No-op unless a10touch_sim=1, and the
+- * started flag keeps the later sweet_emmc call from starting a second
+- * thread.
+- */
+-void
+-a10_touch_qemu_start(void)
+-{
+-	int sim = 0;
+-
+-	(void)PE_parse_boot_argn("a10touch_sim", &sim, sizeof(sim));
+-	if (!sim) {
+-		return;
+-	}
+-	a10_touch_init();
+-}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
